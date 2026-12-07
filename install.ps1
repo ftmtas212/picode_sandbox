@@ -11,6 +11,9 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE '.pi\packages\pi-win-sandbox'),
+    [ValidateSet('restricted', 'appcontainer')]
+    [string]$Mode = 'restricted',
+    [switch]$LockPolicy,
     [switch]$InPlace,
     [switch]$Rebuild,
     [switch]$SkipVerify,
@@ -122,7 +125,7 @@ if (-not $KeepBashDefault) {
     }
 }
 
-# 6. Optional initial allowlist domains (handles both `-AllowDomains a,b` and `-AllowDomains "a","b"` via -File)
+# 6. Write initial policy when -AllowDomains, -LockPolicy, or non-default -Mode is specified
 $parsedDomains = @()
 foreach ($item in $AllowDomains) {
     foreach ($part in ($item -split ',')) {
@@ -132,20 +135,23 @@ foreach ($item in $AllowDomains) {
         }
     }
 }
-if ($parsedDomains.Count -gt 0) {
+if ($parsedDomains.Count -gt 0 -or $LockPolicy -or $Mode -ne 'restricted') {
     $cfgPath = Join-Path $piAgentDir 'win-sandbox.json'
+    $netMode = if ($Mode -eq 'appcontainer' -or $parsedDomains.Count -eq 0) { 'off' } else { 'allowlist' }
     $cfg = @{
+        locked = [bool]$LockPolicy
         global = @{
-            mode = 'restricted'
-            networkMode = 'allowlist'
+            mode = $Mode
+            networkMode = $netMode
             allowedDomains = @($parsedDomains)
+            locked = [bool]$LockPolicy
         }
     }
     if (Test-Path $cfgPath) {
         Copy-Item -Force $cfgPath "$cfgPath.bak"
     }
     $cfg | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 $cfgPath
-    Write-Host "[OK] Saved initial domain allowlist ($($parsedDomains -join ', ')) to $cfgPath" -ForegroundColor Green
+    Write-Host "[OK] Saved sandbox policy (mode=$Mode, net=$netMode, locked=$([bool]$LockPolicy)) to $cfgPath" -ForegroundColor Green
 }
 
 # 7. Run security verification test suite

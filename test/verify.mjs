@@ -2,15 +2,23 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { DEFAULT_POLICY, loadPolicy, saveWorkspacePolicy } from "../src/config.ts";
+import {
+	getMenuLabelsForPolicy,
+	isMutatingSubcommand,
+	resolveSandboxMenuAction,
+	SANDBOX_MENU_ITEMS,
+} from "../src/menu.ts";
 import { checkPathAccess } from "../src/path-guard.ts";
 import { AllowlistProxyServer, matchDomainAllowlist } from "../src/proxy.ts";
 import {
 	buildHelperArgs,
 	buildSandboxEnv,
 	checkSandboxHelper,
+	createSandboxedShellOperations,
+	getWorkspaceAppContainerProfile,
+	getWorkspaceCapabilitySid,
 	HELPER_EXE_PATH,
 } from "../src/runner.ts";
 
@@ -52,9 +60,11 @@ async function httpViaProxy(proxyUrl, targetUrl) {
 async function main() {
 	console.log("=== 1. Path Guard & Symlink Escape Tests ===");
 	const tmpRoot = fs.mkdtempSync(path.join(process.cwd(), ".verify-"));
-	const workspace = path.join(tmpRoot, "workspace");
+	const workspace = path.join(tmpRoot, "workspace-a");
+	const workspaceB = path.join(tmpRoot, "workspace-b");
 	const outside = path.join(tmpRoot, "outside");
 	fs.mkdirSync(workspace, { recursive: true });
+	fs.mkdirSync(workspaceB, { recursive: true });
 	fs.mkdirSync(outside, { recursive: true });
 	fs.writeFileSync(path.join(workspace, "app.ts"), "export const ok = 1;\n");
 	fs.writeFileSync(path.join(workspace, ".env"), "DB_PASS=secret\n");
@@ -109,7 +119,6 @@ async function main() {
 		assert.equal(matchDomainAllowlist("git.corp.internal", 8443, ["git.corp.internal:8443"]).allowed, true);
 		pass("Domain & port allowlist matching prevents suffix spoofing and port scanning");
 
-		// Spin up dummy upstream server on localhost to test live proxy allow/block
 		const dummyUpstream = http.createServer((_req, res) => {
 			res.writeHead(200, { "Content-Type": "text/plain" });
 			res.end("UPSTREAM_OK");
@@ -143,7 +152,59 @@ async function main() {
 			await new Promise((r) => dummyUpstream.close(r));
 		}
 
-		console.log("\n=== 3. Environment Sanitization & Config Persistence Tests ===");
+		console.log("\n=== 3. Menu Dispatch, Locked Policy, Fail-Closed & Env Tests ===");
+		// Verify Network -> off NEVER triggers mode_off (regression test for P1 menu bug)
+		const netOffItem = SANDBOX_MENU_ITEMS.find((i) => i.id === "net_off");
+		const modeOffItem = SANDBOX_MENU_ITEMS.find((i) => i.id === "mode_off");
+		assert.equal(resolveSandboxMenuAction(netOffItem.label), "net_off");
+		assert.equal(resolveSandboxMenuAction(modeOffItem.label), "mode_off");
+		const simPolicy = { ...DEFAULT_POLICY, mode: "restricted", networkMode: "allowlist" };
+		if (resolveSandboxMenuAction(netOffItem.label) === "net_off") {
+			simPolicy.networkMode = "off";
+		}
+		assert.equal(simPolicy.mode, "restricted", "Disabling network must keep file sandbox active");
+		assert.equal(simPolicy.networkMode, "off");
+		pass("Menu 'Network -> off' maps strictly to net_off and keeps file sandbox active");
+
+		// Verify locked policy hides all mutating menu items & blocks mutating subcommands
+		const lockedLabels = getMenuLabelsForPolicy({ locked: true });
+		assert.equal(lockedLabels.length, 3);
+		assert.ok(!lockedLabels.includes(modeOffItem.label));
+		assert.ok(!lockedLabels.includes(netOffItem.label));
+		assert.equal(isMutatingSubcommand("mode"), true);
+		assert.equal(isMutatingSubcommand("allow"), true);
+		assert.equal(isMutatingSubcommand("add-write"), true);
+		assert.equal(isMutatingSubcommand("status"), false);
+		assert.equal(isMutatingSubcommand("log"), false);
+		pass("Locked policy hides mutating menu options and flags all mutating subcommands");
+
+		// Verify fail-closed shell operations block execution when startup check fails
+		const chunks = [];
+		const failingOps = createSandboxedShellOperations({
+			workspaceCwd: workspace,
+			getPolicy: () => ({ ...DEFAULT_POLICY, mode: "appcontainer" }),
+			getProxyUrl: () => null,
+			getFailureReason: () => "AppContainer unavailable",
+			resolveShellConfig: () => ({ shell: "cmd.exe", args: ["/c"] }),
+		});
+		const failRes = await failingOps.exec("echo SHOULD_NOT_RUN", workspace, {
+			onData: (b) => chunks.push(b.toString()),
+		});
+		assert.equal(failRes.exitCode, 125);
+		assert.ok(chunks.join("").includes("BLOCKED (fail-closed)"));
+		assert.ok(!chunks.join("").includes("SHOULD_NOT_RUN"));
+		pass("Fail-closed runner blocks shell execution when sandbox check fails");
+
+		// Verify distinct per-workspace SIDs and AppContainer profiles
+		const sidA = getWorkspaceCapabilitySid(workspace, DEFAULT_POLICY);
+		const sidB = getWorkspaceCapabilitySid(workspaceB, DEFAULT_POLICY);
+		assert.notEqual(sidA, sidB);
+		const profA = getWorkspaceAppContainerProfile(workspace, DEFAULT_POLICY);
+		const profB = getWorkspaceAppContainerProfile(workspaceB, DEFAULT_POLICY);
+		assert.notEqual(profA, profB);
+		pass("Distinct workspaces derive distinct restricted SIDs and AppContainer profiles");
+
+		// Environment sanitization
 		const dirtyEnv = {
 			PATH: process.env.PATH || "",
 			ANTHROPIC_API_KEY: "sk-ant-secret",
@@ -174,57 +235,81 @@ async function main() {
 		assert.equal(cleanAllow.npm_config_offline, undefined);
 		pass("Injects allowlist proxy URL when networkMode=allowlist");
 
+		// Locked policy persistence & PI_WIN_SANDBOX_LOCKED_POLICY env override
 		const cfgPath = path.join(tmpRoot, "win-sandbox.json");
-		saveWorkspacePolicy(workspace, { ...DEFAULT_POLICY, allowedDomains: ["*.corp.internal"], networkMode: "allowlist" }, "workspace", cfgPath);
+		saveWorkspacePolicy(
+			workspace,
+			{ ...DEFAULT_POLICY, allowedDomains: ["*.corp.internal"], networkMode: "allowlist", locked: true },
+			"global",
+			cfgPath,
+		);
+		saveWorkspacePolicy(workspace, { ...DEFAULT_POLICY, locked: false }, "workspace", cfgPath);
 		const reloaded = loadPolicy(workspace, cfgPath);
-		assert.deepEqual(reloaded.allowedDomains, ["*.corp.internal"]);
-		assert.equal(reloaded.networkMode, "allowlist");
-		pass("Persists and reloads per-workspace sandbox policy outside workspace");
+		assert.equal(reloaded.locked, true, "Workspace override must not unlock global locked policy");
 
-		console.log("\n=== 4. Native Windows Sandbox Helper Tests ===");
+		const lockedEnvFile = path.join(tmpRoot, "corp-locked.json");
+		fs.writeFileSync(lockedEnvFile, JSON.stringify({ mode: "appcontainer", networkMode: "off" }));
+		process.env.PI_WIN_SANDBOX_LOCKED_POLICY = lockedEnvFile;
+		try {
+			const envLocked = loadPolicy(workspace, cfgPath);
+			assert.equal(envLocked.locked, true);
+			assert.equal(envLocked.mode, "appcontainer");
+		} finally {
+			delete process.env.PI_WIN_SANDBOX_LOCKED_POLICY;
+		}
+		pass("Locked policy cannot be unlocked by workspace override and honors PI_WIN_SANDBOX_LOCKED_POLICY");
+
+		console.log("\n=== 4. Native Windows Sandbox Helper & Cross-Workspace Isolation Tests ===");
 		assert.equal(fs.existsSync(HELPER_EXE_PATH), true, `Missing ${HELPER_EXE_PATH}`);
-		const rCheck = checkSandboxHelper("restricted");
-		const aCheck = checkSandboxHelper("appcontainer");
-		assert.equal(rCheck.ok, true, `restricted --check failed: ${rCheck.error}`);
-		assert.equal(aCheck.ok, true, `appcontainer --check failed: ${aCheck.error}`);
-		pass(`Native helper self-check OK (restricted SID=${rCheck.sid}, appcontainer SID=${aCheck.sid})`);
+		const rCheckA = checkSandboxHelper("restricted", workspace, DEFAULT_POLICY);
+		const rCheckB = checkSandboxHelper("restricted", workspaceB, DEFAULT_POLICY);
+		const aCheckA = checkSandboxHelper("appcontainer", workspace, DEFAULT_POLICY);
+		const aCheckB = checkSandboxHelper("appcontainer", workspaceB, DEFAULT_POLICY);
+		assert.equal(rCheckA.ok, true, `restricted A --check failed: ${rCheckA.error}`);
+		assert.equal(rCheckB.ok, true, `restricted B --check failed: ${rCheckB.error}`);
+		assert.equal(aCheckA.ok, true, `appcontainer A --check failed: ${aCheckA.error}`);
+		assert.equal(aCheckB.ok, true, `appcontainer B --check failed: ${aCheckB.error}`);
+		assert.notEqual(rCheckA.sid, rCheckB.sid);
+		assert.notEqual(aCheckA.sid, aCheckB.sid);
+		pass(`Native helper self-check OK with distinct per-workspace SIDs (A != B)`);
 
-		if (rCheck.nestedAppContainer) {
+		if (rCheckA.nestedAppContainer) {
 			skip(
-				"Live kernel write/read/network isolation tests",
-				"current test shell is already inside an AppContainer; run `node ./test/verify.mjs` from a normal Windows terminal to verify live kernel ACL/AppContainer enforcement",
+				"Live kernel write/read/network & A/B cross-workspace isolation tests",
+				"current shell is already inside an AppContainer; run `node ./test/verify.mjs` from a normal Windows terminal",
 			);
 		} else {
-			// Live Restricted Token kernel tests
-			const rTmp = path.join(tmpRoot, "rtmp");
-			fs.mkdirSync(rTmp, { recursive: true });
+			const rTmpA = path.join(tmpRoot, "rtmp-a");
+			const rTmpB = path.join(tmpRoot, "rtmp-b");
+			fs.mkdirSync(rTmpA, { recursive: true });
+			fs.mkdirSync(rTmpB, { recursive: true });
 			const envFile = path.join(workspace, ".env");
 
 			const rAllow = spawnSync(
 				HELPER_EXE_PATH,
 				[
 					"--mode", "restricted",
-					"--cap-sid", rCheck.sid,
+					"--cap-sid", rCheckA.sid,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", rTmp,
+					"--temp-dir", rTmpA,
 					"--deny-write", envFile,
 					"--", "cmd.exe", "/c", "echo ok > inside.txt",
 				],
 				{ encoding: "utf8" },
 			);
-			assert.equal(rAllow.status, 0, `restricted write inside workspace failed: ${rAllow.stderr}`);
+			assert.equal(rAllow.status, 0, `restricted write inside workspace A failed: ${rAllow.stderr}`);
 			assert.equal(fs.existsSync(path.join(workspace, "inside.txt")), true);
-			pass("[KERNEL] Restricted mode ALLOWS writing inside workspace");
+			pass("[KERNEL] Restricted mode ALLOWS writing inside workspace A");
 
 			const rDenyOut = spawnSync(
 				HELPER_EXE_PATH,
 				[
 					"--mode", "restricted",
-					"--cap-sid", rCheck.sid,
+					"--cap-sid", rCheckA.sid,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", rTmp,
+					"--temp-dir", rTmpA,
 					"--", "cmd.exe", "/c", `echo hack > "${path.join(outside, "escaped.txt")}"`,
 				],
 				{ encoding: "utf8" },
@@ -233,14 +318,31 @@ async function main() {
 			assert.equal(fs.existsSync(path.join(outside, "escaped.txt")), false);
 			pass("[KERNEL] Restricted mode BLOCKS writing outside workspace");
 
+			// Cross-workspace A -> B isolation test (restricted mode): B must NOT be able to write to A!
+			const rCrossBA = spawnSync(
+				HELPER_EXE_PATH,
+				[
+					"--mode", "restricted",
+					"--cap-sid", rCheckB.sid,
+					"--cwd", workspaceB,
+					"--writable", workspaceB,
+					"--temp-dir", rTmpB,
+					"--", "cmd.exe", "/c", `echo cross_pwn > "${path.join(workspace, "from-b.txt")}"`,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.notEqual(rCrossBA.status, 0, "Workspace B unexpectedly wrote into Workspace A!");
+			assert.equal(fs.existsSync(path.join(workspace, "from-b.txt")), false);
+			pass("[KERNEL] Restricted mode ISOLATES Workspace B from writing into previously-used Workspace A");
+
 			const rDenyEnv = spawnSync(
 				HELPER_EXE_PATH,
 				[
 					"--mode", "restricted",
-					"--cap-sid", rCheck.sid,
+					"--cap-sid", rCheckA.sid,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", rTmp,
+					"--temp-dir", rTmpA,
 					"--deny-write", envFile,
 					"--", "cmd.exe", "/c", "echo hacked > .env",
 				],
@@ -254,10 +356,10 @@ async function main() {
 				HELPER_EXE_PATH,
 				[
 					"--mode", "restricted",
-					"--cap-sid", rCheck.sid,
+					"--cap-sid", rCheckA.sid,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", rTmp,
+					"--temp-dir", rTmpA,
 					"--", process.execPath, "-e", "console.log('NODE_RESTRICTED_OK')",
 				],
 				{ encoding: "utf8" },
@@ -270,10 +372,10 @@ async function main() {
 				HELPER_EXE_PATH,
 				[
 					"--mode", "restricted",
-					"--cap-sid", rCheck.sid,
+					"--cap-sid", rCheckA.sid,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", rTmp,
+					"--temp-dir", rTmpA,
 					"--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Write-Output 'PS_RESTRICTED_OK'",
 				],
 				{ encoding: "utf8" },
@@ -282,40 +384,43 @@ async function main() {
 			assert.ok((rPsOk.stdout || "").includes("PS_RESTRICTED_OK"));
 			pass("[KERNEL] Restricted mode runs PowerShell cleanly");
 
-			// Verify automatic shell bridging in runner.ts (MSYS2 bash -> PowerShell in restricted, cmd.exe in appcontainer)
 			const fakeBash = { shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["-c"] };
-			const bridgedRestricted = buildHelperArgs(workspace, workspace, { ...DEFAULT_POLICY, mode: "restricted" }, fakeBash, "Write-Output 1", rTmp);
+			const bridgedRestricted = buildHelperArgs(workspace, workspace, { ...DEFAULT_POLICY, mode: "restricted" }, fakeBash, "Write-Output 1", rTmpA);
 			assert.ok(bridgedRestricted.helperArgs.some((a) => a.toLowerCase().endsWith("powershell.exe")));
-			const bridgedAc = buildHelperArgs(workspace, workspace, { ...DEFAULT_POLICY, mode: "appcontainer" }, fakeBash, "echo 1", rTmp);
+			const bridgedAc = buildHelperArgs(workspace, workspace, { ...DEFAULT_POLICY, mode: "appcontainer" }, fakeBash, "echo 1", rTmpA);
 			assert.ok(bridgedAc.helperArgs.some((a) => a.toLowerCase().endsWith("cmd.exe")));
 			pass("Runner bridges MSYS2 bash.exe -> PowerShell (restricted) and cmd.exe (appcontainer)");
 
-			// Live AppContainer kernel tests (write + read + raw TCP socket network block via built-in curl.exe!)
-			const aTmp = path.join(tmpRoot, "atmp");
-			fs.mkdirSync(aTmp, { recursive: true });
+			// Live AppContainer kernel tests + A/B cross-workspace isolation
+			const aTmpA = path.join(tmpRoot, "atmp-a");
+			const aTmpB = path.join(tmpRoot, "atmp-b");
+			fs.mkdirSync(aTmpA, { recursive: true });
+			fs.mkdirSync(aTmpB, { recursive: true });
 
 			const aWriteIn = spawnSync(
 				HELPER_EXE_PATH,
 				[
 					"--mode", "appcontainer",
+					"--profile", aCheckA.profile,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", aTmp,
-					"--", "cmd.exe", "/c", "echo ac_ok > ac_inside.txt",
+					"--temp-dir", aTmpA,
+					"--", "cmd.exe", "/c", "echo WS_A_PRIVATE > ac_inside.txt",
 				],
 				{ encoding: "utf8" },
 			);
-			assert.equal(aWriteIn.status, 0, `appcontainer write inside failed: ${aWriteIn.stderr}`);
+			assert.equal(aWriteIn.status, 0, `appcontainer write inside A failed: ${aWriteIn.stderr}`);
 			assert.equal(fs.existsSync(path.join(workspace, "ac_inside.txt")), true);
-			pass("[KERNEL] AppContainer mode ALLOWS writing inside workspace");
+			pass("[KERNEL] AppContainer mode ALLOWS writing inside workspace A");
 
 			const aReadOut = spawnSync(
 				HELPER_EXE_PATH,
 				[
 					"--mode", "appcontainer",
+					"--profile", aCheckA.profile,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", aTmp,
+					"--temp-dir", aTmpA,
 					"--", "cmd.exe", "/c", `type "${path.join(outside, "secret.txt")}"`,
 				],
 				{ encoding: "utf8" },
@@ -324,15 +429,47 @@ async function main() {
 			assert.equal((aReadOut.stdout || "").includes("TOP_SECRET"), false);
 			pass("[KERNEL] AppContainer mode BLOCKS reading private files outside workspace");
 
-			// Test kernel-level raw network blocking inside AppContainer using Windows built-in curl.exe (ignoring proxy env!)
+			// Cross-workspace A -> B isolation test (AppContainer mode): B must NOT read OR write Workspace A!
+			const aCrossRead = spawnSync(
+				HELPER_EXE_PATH,
+				[
+					"--mode", "appcontainer",
+					"--profile", aCheckB.profile,
+					"--cwd", workspaceB,
+					"--writable", workspaceB,
+					"--temp-dir", aTmpB,
+					"--", "cmd.exe", "/c", `type "${path.join(workspace, "ac_inside.txt")}"`,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.notEqual(aCrossRead.status, 0, "Workspace B AppContainer unexpectedly read Workspace A!");
+			assert.equal((aCrossRead.stdout || "").includes("WS_A_PRIVATE"), false);
+
+			const aCrossWrite = spawnSync(
+				HELPER_EXE_PATH,
+				[
+					"--mode", "appcontainer",
+					"--profile", aCheckB.profile,
+					"--cwd", workspaceB,
+					"--writable", workspaceB,
+					"--temp-dir", aTmpB,
+					"--", "cmd.exe", "/c", `echo pwn > "${path.join(workspace, "ac_from_b.txt")}"`,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.notEqual(aCrossWrite.status, 0, "Workspace B AppContainer unexpectedly wrote Workspace A!");
+			assert.equal(fs.existsSync(path.join(workspace, "ac_from_b.txt")), false);
+			pass("[KERNEL] AppContainer mode ISOLATES Workspace B from reading & writing previously-used Workspace A");
+
 			const curlExe = "C:\\Windows\\System32\\curl.exe";
 			const aCurlVer = spawnSync(
 				HELPER_EXE_PATH,
 				[
 					"--mode", "appcontainer",
+					"--profile", aCheckA.profile,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", aTmp,
+					"--temp-dir", aTmpA,
 					"--", curlExe, "--version",
 				],
 				{ encoding: "utf8" },
@@ -345,9 +482,10 @@ async function main() {
 				HELPER_EXE_PATH,
 				[
 					"--mode", "appcontainer",
+					"--profile", aCheckA.profile,
 					"--cwd", workspace,
 					"--writable", workspace,
-					"--temp-dir", aTmp,
+					"--temp-dir", aTmpA,
 					"--", curlExe, "--noproxy", "*", "--max-time", "3", "-sS", "http://1.1.1.1/",
 				],
 				{ encoding: "utf8" },

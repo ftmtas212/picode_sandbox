@@ -22,15 +22,17 @@
 | 能力 | `restricted`（預設，移植 Codex `unelevated`） | `appcontainer`（嚴格離線模式） |
 |---|---|---|
 | 需要 Admin 權限 | **否** | **否** |
-| 檔案寫入隔離 | **OS 核心級**（`CreateRestrictedToken` + `WRITE_RESTRICTED` + 合成 SID NTFS ACL，並對 `.env`/`.git` 加 DENY Write ACE） | **OS 核心級**（AppContainer SID 僅授權 workspace 與專屬 temp） |
-| 檔案讀取隔離 | Pi 檔案工具層鎖在 workspace；Shell 子行程可讀系統與一般工具鏈 | **OS 核心級**（Shell 子行程預設連個人文件、`.ssh` 等 workspace 外私有檔都無法讀取） |
-| 網路存取控制 | 預設離線（Dead-Proxy `127.0.0.1:9` + `npm`/`pip`/`cargo` 離線旗標）；支援開啟**本機網域白名單 Proxy** | **OS 核心級完全斷網**（0 network capabilities，連 `curl --noproxy` / Raw TCP Socket 都被 Windows kernel 直接拒絕） |
+| 跨專案身分隔離 | **每專案獨立 SID**（依 workspace 與寫入設定雜湊衍生，A/B 專案不累積權限） | **每專案獨立 AppContainer Profile**（`PiWinSandbox.<hash>`，A/B 專案完全互隔） |
+| 檔案寫入隔離 | **OS 核心級**（`CreateRestrictedToken` + `WRITE_RESTRICTED` + NTFS ACL，並對 `.env`/`.git` 加 DENY Write ACE） | **OS 核心級**（AppContainer SID 僅授權該 workspace 與專屬 temp） |
+| 檔案讀取隔離 | Pi 檔案工具層鎖在 workspace；Shell 子行程可讀系統與一般工具鏈 | **OS 核心級**（Shell 子行程預設連其他專案、個人文件、`.ssh` 都無法讀取） |
+| 網路存取控制 | **Proxy / 環境變數層**（預設 `proxy-off` `127.0.0.1:9` + 套件管理器離線旗標；支援開啟本機網域白名單 Proxy，但非核心防火牆） | **OS 核心級完全斷網**（0 network capabilities，連 `curl --noproxy` / Raw TCP Socket 都被 Windows kernel 直接拒絕） |
+| Fail-Closed 保證 | 必要 ACL、Job Object 或啟動前 Token 驗證失敗即終止子行程 | 同左，且 **絕不自動降級** 為 `restricted` |
 | 憑證環境變數清除 | 自動移除 `ANTHROPIC_*`、`OPENAI_*`、`AWS_*`、`*_TOKEN`、`*_API_KEY`、`*_PASSWORD` 等 | 同左 |
-| 行程樹清理與剪貼簿防護 | Windows Job Object（`KILL_ON_JOB_CLOSE` + 禁用剪貼簿讀寫） | Windows Job Object（`KILL_ON_JOB_CLOSE`）+ AppContainer UIPI |
 | Shell 相容性 | PowerShell / Node.js / Python / Git / npm / pip（MSYS2 `bash.exe` 自動橋接為 PowerShell） | 原生 `cmd.exe` 與 Win32 原生工具（自動由 bash/PS 5.1 橋接為 `cmd.exe`） |
 
-> **為什麼設定檔不在專案資料夾內？**
-> 所有沙盒策略統一存放在使用者目錄 `~/.pi/agent/win-sandbox.json`（內含 `global` 與依專案路徑區分的 `workspaces`），刻意**不讀取**專案內的 `.pi/win-sandbox.json`，避免惡意 repo 透過放置設定檔自行關閉沙盒或放寬白名單。
+> **政策鎖定與防竄改設計**：
+> - 安全策略統一存放在 `~/.pi/agent/win-sandbox.json`（或由環境變數 `PI_WIN_SANDBOX_LOCKED_POLICY` 指定的唯讀策略檔），刻意**不讀取**專案內的 `.pi/win-sandbox.json`。
+> - 啟用 `"locked": true`（或透過 `install.ps1 -LockPolicy` / `PI_WIN_SANDBOX_LOCKED_POLICY`）後，**所有 CLI `--sandbox-*` 參數覆寫與 `/sandbox` 互動修改指令都會被拒絕**，僅保留 `status` / `log` / `check` 唯讀檢視。
 
 ---
 
@@ -43,10 +45,14 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-若要安裝時一併設定公司內網／套件庫白名單：
+若要安裝時一併設定公司內網／套件庫白名單，或鎖定為核心離線 AppContainer 政策：
 
 ```powershell
+# 開發者自用＋預設白名單
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -AllowDomains "registry.npmjs.org","*.corp.internal"
+
+# 鎖定政策為嚴格 AppContainer 離線模式（禁止在執行期間透過 /sandbox 或 CLI 參數放寬）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Mode appcontainer -LockPolicy
 ```
 
 `install.ps1` 會自動完成：
@@ -83,7 +89,7 @@ pi -e C:\Users\<你>\tools\pi-win-sandbox
 ```powershell
 node .\test\verify.mjs
 ```
-應看到 **22 passed, 0 skipped**（涵蓋路徑逃逸、NTFS Junction、白名單 Proxy、環境變數清除、Restricted Token 寫入/保護檔封鎖，以及 AppContainer 核心斷網與外部讀取封鎖）。
+應看到 **28 passed, 0 skipped**（涵蓋路徑逃逸、NTFS Junction、白名單 Proxy、選單邏輯、鎖定政策、Fail-Closed 阻斷、A/B 跨工作區互隔實測，以及 AppContainer 核心斷網與外部讀取封鎖）。
 
 ---
 
@@ -142,7 +148,8 @@ pi --sandbox-mode restricted --sandbox-net allowlist --sandbox-allow "registry.n
 
 ## 已知限制與注意事項
 
-1. **檔案系統需求**：`restricted` 與 `appcontainer` 的核心檔案隔離仰賴 **NTFS ACL**，請將專案放在 NTFS 磁碟（例如一般 `C:\`、`D:\`），勿放在 exFAT/FAT32 隨身碟。
+1. **隔離範圍（Extension 層 vs 整支 Pi 程序）**：本套件在 Host Pi 內以 Extension 攔截所有內建檔案工具並將 Shell 子行程關入 OS 沙盒，因此 **Pi 主程序本身及其他第三方 Extension 仍在 Host 權限下執行**；若你的威脅模型要求連 Pi 主程序與第三方外掛都關入沙盒，需於啟動 Pi 外層再包一層容器或 AppContainer。
+2. **檔案系統需求**：`restricted` 與 `appcontainer` 的核心檔案隔離仰賴 **NTFS ACL**，請將專案放在 NTFS 磁碟（例如一般 `C:\`、`D:\`），勿放在 exFAT/FAT32 隨身碟。
 2. **`restricted` 模式的網路邊界**：在無 Admin 下無法新增 Windows 防火牆/WFP 規則，因此 `restricted` 的網域白名單是透過 Proxy 環境變數攔截（適用於 `git`、`npm`、`pip`、`curl`、`node`、`python` 等正常開發工具）；若要執行**完全不可信的二進位程式**，請切換為 `/sandbox mode appcontainer` 以獲得 Windows 核心級強制斷網與讀取隔離。
 3. **`appcontainer` 模式的工具鏈注意事項**：
    - 無 Admin 下 Windows 不允許 AppContainer 連 `127.0.0.1`，故 `appcontainer` 固定為完全斷網。

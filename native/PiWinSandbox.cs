@@ -1,14 +1,18 @@
 // PiWinSandbox.cs - Native Windows Sandbox Runner for Pi CLI
 // Zero external dependencies; compiles with Windows built-in .NET Framework csc.exe.
 // Supports two non-admin OS-level isolation modes:
-//   1. restricted   - Win32 CreateRestrictedToken (WRITE_RESTRICTED + synthetic S-1-5-21 SID + NTFS DACL + Job Object)
-//   2. appcontainer - Win32 AppContainer (0 network capabilities => kernel-level offline + strict read/write isolation)
+//   1. restricted   - Win32 CreateRestrictedToken (WRITE_RESTRICTED + per-workspace synthetic S-1-5-21 SID + NTFS DACL + Job Object)
+//   2. appcontainer - Win32 AppContainer (0 network capabilities => kernel-level offline + strict per-workspace read/write isolation)
+//
+// Security invariant: FAIL-CLOSED. If required ACLs, Job Object assignment, or pre-resume token verification fail,
+// the suspended child process is terminated and the helper exits non-zero.
 
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace PiWinSandbox
@@ -25,7 +29,6 @@ namespace PiWinSandbox
         public const uint WRITE_RESTRICTED = 0x8;
 
         public const uint CREATE_SUSPENDED = 0x00000004;
-        public const uint DETACHED_PROCESS = 0x00000008;
         public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
 
@@ -41,6 +44,8 @@ namespace PiWinSandbox
         public const int TokenDefaultDacl = 6;
         public const int TokenRestrictedSids = 11;
         public const int TokenIsAppContainer = 29;
+        public const int TokenCapabilities = 30;
+        public const int TokenAppContainerSid = 31;
         public const uint SE_GROUP_LOGON_ID = 0xC0000000;
         public const uint GENERIC_ALL = 0x10000000;
 
@@ -52,8 +57,6 @@ namespace PiWinSandbox
         public const uint JOB_OBJECT_UILIMIT_WRITECLIPBOARD = 0x00000004;
         public const uint JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS = 0x00000008;
         public const uint JOB_OBJECT_UILIMIT_DISPLAYSETTINGS = 0x00000010;
-        public const uint JOB_OBJECT_UILIMIT_GLOBALATOMS = 0x00000020;
-        public const uint JOB_OBJECT_UILIMIT_DESKTOP = 0x00000040;
         public const uint JOB_OBJECT_UILIMIT_EXITWINDOWS = 0x00000080;
 
         public static readonly IntPtr PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = new IntPtr(0x00020009);
@@ -72,7 +75,7 @@ namespace PiWinSandbox
         public const int TRUSTEE_IS_SID = 0;
         public const int TRUSTEE_IS_UNKNOWN = 0;
 
-        public const uint SUB_CONTAINERS_AND_OBJECTS_INHERIT = 0x3; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        public const uint SUB_CONTAINERS_AND_OBJECTS_INHERIT = 0x3;
         public const uint NO_INHERITANCE = 0x0;
 
         // File access rights
@@ -229,6 +232,10 @@ namespace PiWinSandbox
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint ResumeThread(IntPtr hThread);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
@@ -395,7 +402,7 @@ namespace PiWinSandbox
         public string Mode = "restricted";
         public string Cwd = Environment.CurrentDirectory;
         public string TempDir = null;
-        public string ProfileName = "PiWinSandbox.Strict";
+        public string ProfileName = null;
         public string CapabilitySid = null;
         public bool CheckOnly = false;
         public bool DisableUiLimits = false;
@@ -413,59 +420,37 @@ namespace PiWinSandbox
             return new Win32Exception(err, string.Format("{0} (win32={1}: {2})", op, err, new Win32Exception(err).Message));
         }
 
-        private static string GetOrCreateCapabilitySidString(string fallbackDir)
+        // Derive a deterministic per-workspace synthetic SID (S-1-5-21-...) so separate workspaces
+        // NEVER share NTFS write ACLs.
+        private static string DeriveWorkspaceCapabilitySid(string cwd)
         {
-            string sidFile = null;
-            try
+            string norm = Path.GetFullPath(cwd).TrimEnd('\\', '/').ToUpperInvariant();
+            using (var sha = SHA256.Create())
             {
-                string baseDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "pi-win-sandbox");
-                Directory.CreateDirectory(baseDir);
-                sidFile = Path.Combine(baseDir, "cap-sid.txt");
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes("pi-win-sandbox:restricted:" + norm));
+                uint r1 = BitConverter.ToUInt32(hash, 0);
+                uint r2 = BitConverter.ToUInt32(hash, 4);
+                uint r3 = BitConverter.ToUInt32(hash, 8);
+                uint r4 = BitConverter.ToUInt32(hash, 12);
+                return string.Format("S-1-5-21-{0}-{1}-{2}-{3}", r1, r2, r3, r4);
             }
-            catch
-            {
-                if (!string.IsNullOrEmpty(fallbackDir))
-                {
-                    try
-                    {
-                        Directory.CreateDirectory(fallbackDir);
-                        sidFile = Path.Combine(fallbackDir, "cap-sid.txt");
-                    }
-                    catch { sidFile = null; }
-                }
-            }
+        }
 
-            if (sidFile != null && File.Exists(sidFile))
+        // Derive a deterministic per-workspace AppContainer profile name so separate workspaces
+        // NEVER share AppContainer SIDs or accumulated folder ACLs.
+        private static string DeriveWorkspaceProfileName(string cwd)
+        {
+            string norm = Path.GetFullPath(cwd).TrimEnd('\\', '/').ToUpperInvariant();
+            using (var sha = SHA256.Create())
             {
-                try
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes("pi-win-sandbox:appcontainer:" + norm));
+                var sb = new StringBuilder("PiWinSandbox.");
+                for (int i = 0; i < 12; i++)
                 {
-                    string existing = File.ReadAllText(sidFile).Trim();
-                    if (existing.StartsWith("S-1-5-21-"))
-                    {
-                        return existing;
-                    }
+                    sb.Append(hash[i].ToString("x2"));
                 }
-                catch { }
+                return sb.ToString();
             }
-
-            byte[] bytes = new byte[16];
-            using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create())
-            {
-                rng.GetBytes(bytes);
-            }
-            uint r1 = BitConverter.ToUInt32(bytes, 0);
-            uint r2 = BitConverter.ToUInt32(bytes, 4);
-            uint r3 = BitConverter.ToUInt32(bytes, 8);
-            uint r4 = BitConverter.ToUInt32(bytes, 12);
-            string sid = string.Format("S-1-5-21-{0}-{1}-{2}-{3}", r1, r2, r3, r4);
-            if (sidFile != null)
-            {
-                try { File.WriteAllText(sidFile, sid + Environment.NewLine, Encoding.ASCII); }
-                catch { }
-            }
-            return sid;
         }
 
         private static Options ParseArgs(string[] args)
@@ -542,8 +527,8 @@ namespace PiWinSandbox
         private static void PrintUsage()
         {
             Console.Error.WriteLine(
-                "Usage: pi-win-sandbox.exe --mode <restricted|appcontainer> [--cwd <dir>] [--temp-dir <dir>] " +
-                "[--writable <dir>]... [--readable <dir>]... [--deny-write <path>]... [--check] -- <exe> [args...]");
+                "Usage: pi-win-sandbox.exe --mode <restricted|appcontainer> [--cwd <dir>] [--profile <name>] [--cap-sid <sid>] " +
+                "[--temp-dir <dir>] [--writable <dir>]... [--readable <dir>]... [--deny-write <path>]... [--check] -- <exe> [args...]");
         }
 
         private static string QuoteArg(string arg)
@@ -623,7 +608,7 @@ namespace PiWinSandbox
             }
         }
 
-        private static bool IsCurrentProcessAppContainer(IntPtr tokenHandle)
+        private static bool IsTokenAppContainer(IntPtr tokenHandle)
         {
             uint isAc = 0;
             uint retLen = 0;
@@ -642,7 +627,7 @@ namespace PiWinSandbox
             return isAc != 0;
         }
 
-        private static int GetCurrentRestrictedSidCount(IntPtr tokenHandle)
+        private static int GetTokenRestrictedSidCount(IntPtr tokenHandle)
         {
             uint len = 0;
             Native.GetTokenInformation(tokenHandle, Native.TokenRestrictedSids, IntPtr.Zero, 0, out len);
@@ -660,8 +645,94 @@ namespace PiWinSandbox
             }
         }
 
-        // Adds capSid (GENERIC_ALL) to the restricted token's TokenDefaultDacl so tools like Git Bash (MSYS2/Cygwin)
-        // can open their own newly-created signal pipes/events/sections under a WRITE_RESTRICTED token.
+        private static int GetTokenCapabilityCount(IntPtr tokenHandle)
+        {
+            uint len = 0;
+            Native.GetTokenInformation(tokenHandle, Native.TokenCapabilities, IntPtr.Zero, 0, out len);
+            if (len < 4) return -1;
+            IntPtr buf = Marshal.AllocHGlobal((int)len);
+            try
+            {
+                if (!Native.GetTokenInformation(tokenHandle, Native.TokenCapabilities, buf, len, out len))
+                    return -1;
+                return Marshal.ReadInt32(buf);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private static void VerifyRestrictedChildToken(IntPtr childProcess)
+        {
+            IntPtr tok;
+            if (!Native.OpenProcessToken(childProcess, Native.TOKEN_QUERY, out tok))
+            {
+                throw Win32Error("OpenProcessToken(child restricted) failed");
+            }
+            try
+            {
+                int count = GetTokenRestrictedSidCount(tok);
+                if (count <= 0)
+                {
+                    throw new InvalidOperationException("Child process token is missing restricted SIDs; aborting fail-closed.");
+                }
+            }
+            finally
+            {
+                Native.CloseHandle(tok);
+            }
+        }
+
+        private static void VerifyAppContainerChildToken(IntPtr childProcess, string expectedSidStr)
+        {
+            IntPtr tok;
+            if (!Native.OpenProcessToken(childProcess, Native.TOKEN_QUERY, out tok))
+            {
+                throw Win32Error("OpenProcessToken(child appcontainer) failed");
+            }
+            try
+            {
+                if (!IsTokenAppContainer(tok))
+                {
+                    throw new InvalidOperationException("Child process is not running in an AppContainer; aborting fail-closed.");
+                }
+                int capCount = GetTokenCapabilityCount(tok);
+                if (capCount != 0)
+                {
+                    throw new InvalidOperationException("Child AppContainer unexpectedly has capabilities (count=" + capCount + "); aborting fail-closed.");
+                }
+                uint len = 0;
+                Native.GetTokenInformation(tok, Native.TokenAppContainerSid, IntPtr.Zero, 0, out len);
+                if (len < (uint)IntPtr.Size)
+                {
+                    throw new InvalidOperationException("Unable to read child TokenAppContainerSid.");
+                }
+                IntPtr buf = Marshal.AllocHGlobal((int)len);
+                try
+                {
+                    if (!Native.GetTokenInformation(tok, Native.TokenAppContainerSid, buf, len, out len))
+                    {
+                        throw Win32Error("GetTokenInformation(TokenAppContainerSid) failed");
+                    }
+                    IntPtr actualSidPtr = Marshal.ReadIntPtr(buf);
+                    string actualSidStr = SidPtrToString(actualSidPtr);
+                    if (!string.Equals(actualSidStr, expectedSidStr, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("Child AppContainer SID mismatch (" + actualSidStr + " != " + expectedSidStr + ").");
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            finally
+            {
+                Native.CloseHandle(tok);
+            }
+        }
+
         private static void GrantCapSidOnTokenDefaultDacl(IntPtr tokenHandle, IntPtr capSidPtr)
         {
             uint len = 0;
@@ -748,8 +819,6 @@ namespace PiWinSandbox
             }
         }
 
-        // Direct Win32 DACL update using GetNamedSecurityInfoW + SetEntriesInAclW + SetNamedSecurityInfoW
-        // (avoids .NET FileSystemSecurity silent no-ops and works cleanly with synthetic S-1-5-21 and AppContainer S-1-15-2 SIDs)
         private static uint ApplySidAce(string targetPath, IntPtr sidPtr, uint rights, int accessMode, uint inheritance)
         {
             IntPtr owner, group, oldDacl, sacl, sd;
@@ -808,18 +877,17 @@ namespace PiWinSandbox
             }
         }
 
-        private static void EnsureDirectoryAce(string dirPath, IntPtr sidPtr, uint rights, int accessMode, bool warnOnError)
+        private static void EnsureDirectoryAce(string dirPath, IntPtr sidPtr, uint rights, int accessMode, bool failOnError)
         {
             if (!Directory.Exists(dirPath)) return;
             uint rc = ApplySidAce(dirPath, sidPtr, rights, accessMode, Native.SUB_CONTAINERS_AND_OBJECTS_INHERIT);
-            if (rc != 0 && warnOnError)
+            if (rc != 0 && failOnError)
             {
-                Console.Error.WriteLine(string.Format(
-                    "[pi-win-sandbox] warning: SetNamedSecurityInfoW failed on {0} (win32={1}: {2})",
-                    dirPath, rc, new Win32Exception((int)rc).Message));
+                throw Win32Error("SetNamedSecurityInfoW failed on " + dirPath, (int)rc);
             }
         }
 
+        // Fail-closed: if a requested deny-write protection cannot be applied, abort before launching child!
         private static void EnsurePathDenyWriteAce(string targetPath, IntPtr sidPtr)
         {
             if (Directory.Exists(targetPath))
@@ -831,9 +899,7 @@ namespace PiWinSandbox
                 uint rc = ApplySidAce(targetPath, sidPtr, Native.RIGHTS_DENY_WRITE, Native.DENY_ACCESS, Native.NO_INHERITANCE);
                 if (rc != 0)
                 {
-                    Console.Error.WriteLine(string.Format(
-                        "[pi-win-sandbox] warning: deny ACL failed on {0} (win32={1}: {2})",
-                        targetPath, rc, new Win32Exception((int)rc).Message));
+                    throw Win32Error("Failed to apply required deny-write ACL on " + targetPath, (int)rc);
                 }
             }
         }
@@ -922,7 +988,7 @@ namespace PiWinSandbox
         private static int RunRestricted(Options opts)
         {
             string capSidStr = string.IsNullOrEmpty(opts.CapabilitySid)
-                ? GetOrCreateCapabilitySidString(opts.TempDir)
+                ? DeriveWorkspaceCapabilitySid(opts.Cwd)
                 : opts.CapabilitySid;
 
             IntPtr currentToken;
@@ -941,6 +1007,7 @@ namespace PiWinSandbox
             IntPtr envBlock = IntPtr.Zero;
             IntPtr hJob = IntPtr.Zero;
             var pi = new Native.PROCESS_INFORMATION();
+            bool resumed = false;
 
             try
             {
@@ -955,8 +1022,8 @@ namespace PiWinSandbox
 
                 if (opts.CheckOnly)
                 {
-                    bool nestedAc = IsCurrentProcessAppContainer(currentToken);
-                    int nestedRestricted = GetCurrentRestrictedSidCount(currentToken);
+                    bool nestedAc = IsTokenAppContainer(currentToken);
+                    int nestedRestricted = GetTokenRestrictedSidCount(currentToken);
                     var testRestrict = new Native.SID_AND_ATTRIBUTES[] {
                         new Native.SID_AND_ATTRIBUTES { Sid = capSidPtr, Attributes = 0 },
                         new Native.SID_AND_ATTRIBUTES { Sid = everyoneSidPtr, Attributes = 0 }
@@ -975,6 +1042,7 @@ namespace PiWinSandbox
                     return 0;
                 }
 
+                // Fail-closed ACL provisioning
                 if (!string.IsNullOrEmpty(opts.TempDir))
                 {
                     Directory.CreateDirectory(opts.TempDir);
@@ -991,7 +1059,6 @@ namespace PiWinSandbox
 
                 logonSidPtr = GetLogonSidPtr(currentToken);
 
-                // Match Codex windows-sandbox-rs: synthetic cap SID + Everyone (for CLR/kernel shared objects) + Logon SID
                 var restrictList = new List<Native.SID_AND_ATTRIBUTES>();
                 restrictList.Add(new Native.SID_AND_ATTRIBUTES { Sid = capSidPtr, Attributes = 0 });
                 restrictList.Add(new Native.SID_AND_ATTRIBUTES { Sid = everyoneSidPtr, Attributes = 0 });
@@ -1042,13 +1109,18 @@ namespace PiWinSandbox
                     throw Win32Error("CreateProcessAsUserW failed");
                 }
 
+                // Fail-closed: verify Job Object assignment AND child token before resuming
                 if (!Native.AssignProcessToJobObject(hJob, pi.hProcess))
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    Console.Error.WriteLine("[pi-win-sandbox] warning: AssignProcessToJobObject failed (err=" + err + ")");
+                    throw Win32Error("AssignProcessToJobObject failed (aborting fail-closed)");
                 }
+                VerifyRestrictedChildToken(pi.hProcess);
 
-                Native.ResumeThread(pi.hThread);
+                if (Native.ResumeThread(pi.hThread) == uint.MaxValue)
+                {
+                    throw Win32Error("ResumeThread failed");
+                }
+                resumed = true;
                 Native.WaitForSingleObject(pi.hProcess, Native.INFINITE);
 
                 uint exitCode;
@@ -1060,6 +1132,10 @@ namespace PiWinSandbox
             }
             finally
             {
+                if (!resumed && pi.hProcess != IntPtr.Zero)
+                {
+                    Native.TerminateProcess(pi.hProcess, 1);
+                }
                 if (pi.hThread != IntPtr.Zero) Native.CloseHandle(pi.hThread);
                 if (pi.hProcess != IntPtr.Zero) Native.CloseHandle(pi.hProcess);
                 if (hJob != IntPtr.Zero) Native.CloseHandle(hJob);
@@ -1078,7 +1154,7 @@ namespace PiWinSandbox
             int hr = Native.CreateAppContainerProfile(
                 profileName,
                 "Pi CLI Sandbox",
-                "Zero-network strict AppContainer sandbox for Pi CLI",
+                "Zero-network strict per-workspace AppContainer sandbox for Pi CLI",
                 IntPtr.Zero,
                 0,
                 out acSid);
@@ -1100,20 +1176,25 @@ namespace PiWinSandbox
 
         private static int RunAppContainer(Options opts)
         {
+            string profileName = string.IsNullOrEmpty(opts.ProfileName)
+                ? DeriveWorkspaceProfileName(opts.Cwd)
+                : opts.ProfileName;
+
             IntPtr curTok;
             bool nestedAc = false;
             if (Native.OpenProcessToken(Native.GetCurrentProcess(), Native.TOKEN_QUERY, out curTok))
             {
-                nestedAc = IsCurrentProcessAppContainer(curTok);
+                nestedAc = IsTokenAppContainer(curTok);
                 Native.CloseHandle(curTok);
             }
 
-            IntPtr acSidPtr = EnsureAppContainerSid(opts.ProfileName);
+            IntPtr acSidPtr = EnsureAppContainerSid(profileName);
             IntPtr attrList = IntPtr.Zero;
             IntPtr secCapPtr = IntPtr.Zero;
             IntPtr envBlock = IntPtr.Zero;
             IntPtr hJob = IntPtr.Zero;
             var pi = new Native.PROCESS_INFORMATION();
+            bool resumed = false;
 
             try
             {
@@ -1123,7 +1204,7 @@ namespace PiWinSandbox
                     Console.WriteLine(string.Format(
                         "{{\"ok\":true,\"mode\":\"appcontainer\",\"sid\":\"{0}\",\"profile\":\"{1}\",\"nestedAppContainer\":{2}}}",
                         acSidStr,
-                        opts.ProfileName,
+                        profileName,
                         nestedAc ? "true" : "false"));
                     return 0;
                 }
@@ -1131,9 +1212,10 @@ namespace PiWinSandbox
                 if (nestedAc)
                 {
                     throw new InvalidOperationException(
-                        "Cannot spawn an AppContainer from inside an existing AppContainer. Run Pi from a normal Windows terminal.");
+                        "Cannot spawn an AppContainer from inside an existing AppContainer (fail-closed). Run Pi from a normal Windows terminal.");
                 }
 
+                // Fail-closed ACL provisioning
                 if (!string.IsNullOrEmpty(opts.TempDir))
                 {
                     Directory.CreateDirectory(opts.TempDir);
@@ -1145,6 +1227,7 @@ namespace PiWinSandbox
                 }
                 foreach (string r in opts.ReadablePaths)
                 {
+                    // Extra readable dirs may be system/admin-owned; best-effort for system dirs
                     EnsureDirectoryAce(r, acSidPtr, Native.RIGHTS_READ_EXEC, Native.GRANT_ACCESS, false);
                 }
                 foreach (string d in opts.DenyWritePaths)
@@ -1191,7 +1274,6 @@ namespace PiWinSandbox
 
                 envBlock = BuildUnicodeEnvBlock(opts.TempDir);
                 var cmdLine = new StringBuilder(BuildCommandLine(opts.Command));
-                // AppContainer already isolates UI/desktop/clipboard via UIPI; avoid extra Job UI limits that can break user32.dll init
                 hJob = CreateHardenedJob(true);
 
                 if (!Native.CreateProcessW(
@@ -1209,13 +1291,18 @@ namespace PiWinSandbox
                     throw Win32Error("CreateProcessW(AppContainer) failed");
                 }
 
+                // Fail-closed: verify Job Object assignment AND AppContainer token before resuming
                 if (!Native.AssignProcessToJobObject(hJob, pi.hProcess))
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    Console.Error.WriteLine("[pi-win-sandbox] warning: AssignProcessToJobObject failed (err=" + err + ")");
+                    throw Win32Error("AssignProcessToJobObject failed (aborting fail-closed)");
                 }
+                VerifyAppContainerChildToken(pi.hProcess, acSidStr);
 
-                Native.ResumeThread(pi.hThread);
+                if (Native.ResumeThread(pi.hThread) == uint.MaxValue)
+                {
+                    throw Win32Error("ResumeThread failed");
+                }
+                resumed = true;
                 Native.WaitForSingleObject(pi.hProcess, Native.INFINITE);
 
                 uint exitCode;
@@ -1227,6 +1314,10 @@ namespace PiWinSandbox
             }
             finally
             {
+                if (!resumed && pi.hProcess != IntPtr.Zero)
+                {
+                    Native.TerminateProcess(pi.hProcess, 1);
+                }
                 if (pi.hThread != IntPtr.Zero) Native.CloseHandle(pi.hThread);
                 if (pi.hProcess != IntPtr.Zero) Native.CloseHandle(pi.hProcess);
                 if (hJob != IntPtr.Zero) Native.CloseHandle(hJob);

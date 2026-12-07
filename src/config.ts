@@ -28,6 +28,11 @@ export interface SandboxPolicy {
 	sandboxUserBash: boolean;
 	/** Block direct access to cloud metadata / loopback IPs via the allowlist proxy unless explicitly allowlisted. */
 	blockPrivateIpProxy: boolean;
+	/**
+	 * When true, CLI flags and interactive `/sandbox` commands CANNOT disable the sandbox,
+	 * switch modes, add allowed domains, or expand read/write paths.
+	 */
+	locked: boolean;
 }
 
 export const DEFAULT_POLICY: SandboxPolicy = {
@@ -93,9 +98,11 @@ export const DEFAULT_POLICY: SandboxPolicy = {
 	],
 	sandboxUserBash: true,
 	blockPrivateIpProxy: true,
+	locked: false,
 };
 
 interface StoredConfigFile {
+	locked?: boolean;
 	global?: Partial<SandboxPolicy>;
 	workspaces?: Record<string, Partial<SandboxPolicy>>;
 }
@@ -127,6 +134,7 @@ function mergePolicy(base: SandboxPolicy, patch?: Partial<SandboxPolicy>): Sandb
 		sandboxUserBash: typeof patch.sandboxUserBash === "boolean" ? patch.sandboxUserBash : base.sandboxUserBash,
 		blockPrivateIpProxy:
 			typeof patch.blockPrivateIpProxy === "boolean" ? patch.blockPrivateIpProxy : base.blockPrivateIpProxy,
+		locked: typeof patch.locked === "boolean" ? patch.locked : base.locked,
 	};
 }
 
@@ -135,7 +143,6 @@ function readConfigFile(configPath: string): StoredConfigFile {
 		if (!fs.existsSync(configPath)) return {};
 		const raw = fs.readFileSync(configPath, "utf8");
 		const parsed = JSON.parse(raw) as StoredConfigFile | Partial<SandboxPolicy>;
-		// Support both flat config file and { global, workspaces } schema
 		if (parsed && ("global" in parsed || "workspaces" in parsed)) {
 			return parsed as StoredConfigFile;
 		}
@@ -146,15 +153,34 @@ function readConfigFile(configPath: string): StoredConfigFile {
 }
 
 /**
- * Loads policy strictly from user-owned ~/.pi/agent/win-sandbox.json.
+ * Loads policy strictly from user-owned ~/.pi/agent/win-sandbox.json (or PI_WIN_SANDBOX_LOCKED_POLICY).
  * Never loads security-weakening policy from the untrusted project workspace.
  */
 export function loadPolicy(cwd: string, configPath = getGlobalConfigPath()): SandboxPolicy {
+	const lockedPolicyEnv = process.env.PI_WIN_SANDBOX_LOCKED_POLICY;
+	if (lockedPolicyEnv && fs.existsSync(lockedPolicyEnv)) {
+		const lockedFile = readConfigFile(lockedPolicyEnv);
+		let lockedPolicy = mergePolicy(DEFAULT_POLICY, lockedFile.global);
+		const wsKey = normalizeWorkspaceKey(cwd);
+		if (lockedFile.workspaces && lockedFile.workspaces[wsKey]) {
+			lockedPolicy = mergePolicy(lockedPolicy, lockedFile.workspaces[wsKey]);
+		}
+		lockedPolicy.locked = true;
+		return lockedPolicy;
+	}
+
 	const file = readConfigFile(configPath);
 	let policy = mergePolicy(DEFAULT_POLICY, file.global);
+	if (file.locked === true) {
+		policy.locked = true;
+	}
 	const wsKey = normalizeWorkspaceKey(cwd);
 	if (file.workspaces && file.workspaces[wsKey]) {
-		policy = mergePolicy(policy, file.workspaces[wsKey]);
+		const wsPatch = file.workspaces[wsKey];
+		// If global policy is locked, do not allow per-workspace overrides to unlock it
+		const wasLocked = policy.locked;
+		policy = mergePolicy(policy, wsPatch);
+		if (wasLocked) policy.locked = true;
 	}
 	return policy;
 }
@@ -170,14 +196,10 @@ export function saveWorkspacePolicy(
 	const file = readConfigFile(configPath);
 	if (scope === "global") {
 		file.global = policy;
+		if (policy.locked) file.locked = true;
 	} else {
 		file.workspaces = file.workspaces || {};
 		file.workspaces[normalizeWorkspaceKey(cwd)] = policy;
 	}
 	fs.writeFileSync(configPath, JSON.stringify(file, null, 2) + "\n", "utf8");
-}
-
-export function getPersistentSidPath(): string {
-	const piAgentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-	return path.join(piAgentDir, "win-sandbox-sid.txt");
 }
