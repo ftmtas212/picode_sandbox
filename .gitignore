@@ -10,3 +10,9 @@ node_modules/
 .pi-load-test/
 .sandbox-*/
 *.log
+
+# Pi Safe portable build outputs
+/portable/
+/Pi-Safe-*.zip
+/portable-appcontainer/portable/
+/portable-appcontainer/company-release/
