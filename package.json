@@ -1,0 +1,23 @@
+{
+  "name": "pi-win-sandbox",
+  "version": "1.0.0",
+  "description": "Standalone Windows native sandbox extension for Pi CLI (Restricted Token + AppContainer + Domain Allowlist Proxy + Path Guard). No WSL2, Docker, MXC, Codex, or Admin required.",
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "sandbox",
+    "windows",
+    "security"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "build:native": "powershell -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1",
+    "package:zip": "powershell -NoProfile -ExecutionPolicy Bypass -File ./package-release.ps1",
+    "test": "node ./test/verify.mjs"
+  }
+}

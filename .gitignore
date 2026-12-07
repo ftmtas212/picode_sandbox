@@ -1,0 +1,12 @@
+# Compiled binaries (auto-built from native/PiWinSandbox.cs via Windows built-in csc.exe)
+bin/*.exe
+
+# Release archives
+dist/
+
+# Node & temporary test artifacts
+node_modules/
+.verify-*/
+.pi-load-test/
+.sandbox-*/
+*.log
