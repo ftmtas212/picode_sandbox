@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -91,7 +91,7 @@ internal static class Native {
             Check(CreateProcess(exe,cmd,IntPtr.Zero,IntPtr.Zero,false,flags,env,cwd,ref si,out pi),"Start sandboxed Node");
             Verify(pi.process,sid);
             Check(ResumeThread(pi.thread)!=uint.MaxValue,"Resume sandboxed Node");
-            uint wait=WaitForSingleObject(pi.process,interactive?uint.MaxValue:60000);
+            uint wait=WaitForSingleObject(pi.process,interactive?uint.MaxValue:120000);
             if (wait==258) throw new TimeoutException("Sandbox check timed out");
             Check(wait==0,"Wait for sandboxed Node");
             uint code; Check(GetExitCodeProcess(pi.process,out code),"Read exit status");

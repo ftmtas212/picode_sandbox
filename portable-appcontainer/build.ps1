@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Policy = "$PSScriptRoot\policy.json",
     [string]$Output = "$PSScriptRoot\portable",
     [string]$PiPackage = "$env:APPDATA\npm\node_modules\@earendil-works\pi-coding-agent"
@@ -23,11 +23,12 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $dest = (New-Item -ItemType Directory -Path $Output).FullName
 foreach ($name in @('runtime','workspace','reference','state')) { [void](New-Item -ItemType Directory -Path (Join-Path $dest $name)) }
 Copy-Item -LiteralPath $node -Destination "$dest\runtime\node.exe"
-Copy-Item -LiteralPath "$PSScriptRoot\bootstrap.cjs" -Destination "$dest\runtime"
+foreach ($file in "bootstrap.cjs","cmd-tool.mjs","cmd-operations.mjs") {
+    Copy-Item -LiteralPath "$PSScriptRoot\$file" -Destination "$dest\runtime"
+}
 Copy-Item -LiteralPath $PiPackage -Destination "$dest\runtime\pi" -Recurse
-& $csc /nologo /target:exe /platform:x64 /optimize+ /r:System.Web.Extensions.dll "/resource:$Policy,policy" "/out:$dest\pi-safe.exe" "$PSScriptRoot\Launcher.cs" "$PSScriptRoot\Native.cs" "$PSScriptRoot\Broker.cs"
+& $csc /nologo /target:exe /platform:x64 /optimize+ /r:System.Web.Extensions.dll "/resource:$Policy,policy" "/out:$dest\pi-safe.exe" "$PSScriptRoot\Launcher.cs" "$PSScriptRoot\Native.cs" "$PSScriptRoot\Broker.cs" "$PSScriptRoot\ModelJson.cs"
 if ($LASTEXITCODE) { throw 'Launcher compilation failed' }
 Copy-Item -LiteralPath "$PSScriptRoot\notices" -Destination "$dest\notices" -Recurse
 Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination "$dest\README.md"
 Write-Output $dest
-

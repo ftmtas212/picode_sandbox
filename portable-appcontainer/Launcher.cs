@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -75,15 +75,16 @@ internal static class Launcher {
                 using(var probeBroker=new Broker(identity,null,null,null)) {
                     env["PI_SAFE_PIPE"]=probeBroker.Address;
                     result=Native.Run(sid,node,bootstrap,"self-test",work,env,false);
-                    if(test && result==0) {
+                    if(result==0) {
                         env["PI_SAFE_MODEL"]="pi-safe-test";
                         result=Native.Run(sid,node,bootstrap,"model-test",work,env,false);
+                        env["PI_SAFE_MODEL"]=cfg["modelId"];
                         if(result==0 && !probeBroker.ModelProbeReceived) throw new Exception("Pi did not contact the test model broker");
                     }
                 }
                 if(listener.Pending()) throw new Exception("Sandbox reached host listener");
                 if(result!=0) throw new Exception("Sandbox self-test failed (exit "+result+"). Pi was not started.");
-                Console.WriteLine("PASS: Pi CLI startup, workspace and reference permissions, private fixture, child process, host loopback denial.");
+                Console.WriteLine("PASS: Pi CLI startup, workspace and reference permissions, private fixture, child isolation, host loopback denial, concurrent IPC and Pi cmd tool round trip.");
             } finally { listener.Stop(); File.Delete(canary); }
             if(test) return 0;
             env.Remove("PI_SAFE_CANARY"); env.Remove("PI_SAFE_PORT");
@@ -100,6 +101,3 @@ internal static class Launcher {
         } finally { Native.FreeSid(sid); }
     }
 }
-
-
-

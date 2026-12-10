@@ -40,7 +40,7 @@ notepad .\company-policy.json
 .\pi-safe.exe
 ~~~
 
-沙箱檢查失敗時，請保存錯誤訊息。公司裝置上的應用程式管控可以封鎖整個執行檔。使用者端無須調整公司原則。模型認證支援 OpenAI 相容的 Chat Completions 與 bearer 金鑰。任意網站、OAuth 登入、git fetch、npm install 都沒有獨立對外連線權。shell 工具使用內建 Windows PowerShell，可用命令與 Bash 語法有差異。
+沙箱檢查失敗時，請保存錯誤訊息。公司裝置上的應用程式管控可以封鎖整個執行檔。使用者端無須調整公司原則。模型認證支援 OpenAI 相容的 Chat Completions 與 bearer 金鑰。任意網站、OAuth 登入、git fetch、npm install 都沒有獨立對外連線權。Pi 的 bash 工具名稱沿用 CLI 介面，命令由 Windows cmd.exe 執行，請使用 cmd 語法。啟動器不會改寫使用者的 settings.json 或 models.json。
 
 ## 權限邊界與本機狀態
 
@@ -48,4 +48,6 @@ notepad .\company-policy.json
 - 授權的資料夾相對於執行檔固定定位。runtime 授予讀取與執行，state 可讀寫以保存設定、快取和工作階段。Windows 本來就開放給 AppContainer 的系統資源及其他已明確授權給 AppContainer 的檔案也可能可讀。自測驗證代表性檔案，無法證明每一個主機檔案都私密。
 - 啟動器用政策內容與安裝路徑產生每使用者的 AppContainer 設定檔，並在套件子目錄增加該 SID 的 NTFS 權限。Windows 會保留設定檔。刪除資料夾並不會移除 Windows 的設定檔。移動或重新打包會使用新的識別碼。
 - 請用本機使用者自己的乾淨目錄展開，每包使用獨立工作區。勿使用接合點、符號連結、硬連結、共用的寬鬆 ACL 或指向主機敏感資料的映射來準備套件。套件根路徑及固定授權目錄會檢查 reparse point。檔案系統沿用 Windows 的 AppContainer 存取規則。
-- 自測會以 Node 及其子程序實測工作區、參考目錄、外部私人檔與主機端已驗證可接受連線的 loopback listener。模型測試經同一條 IPC 送出真實 Pi 請求並回傳合成串流。在未提供實際模型端點時，無法測到公司 TLS、代理或供應商認證。
+- 自測會以 Node 及其子程序實測工作區、參考目錄、外部私人檔與主機端已驗證可接受連線的 loopback listener。每次啟動的測試由模擬模型要求 Pi 執行 cmd 命令，核對工具輸出後才回傳最終串流。在未提供實際模型端點時，無法測到公司 TLS、代理或供應商認證。
+
+開發者可在原始碼目錄執行 node test-broker.mjs。測試會使用本機假端點，檢查並行請求、取消、原始 JSON 位元組、模型 ID、429 狀態與 Retry-After 標頭。每筆請求上限為 16 MiB，支援六條同時使用的管線。
