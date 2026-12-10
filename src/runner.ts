@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getPersistentSidPath, type SandboxMode, type SandboxPolicy } from "./config.ts";
+import type { SandboxMode, SandboxPolicy } from "./config.ts";
 import { resolveCanonicalPath, resolveOsDenyWritePaths } from "./path-guard.ts";
 
 export interface ShellConfigLike {
@@ -58,37 +58,52 @@ export function ensureHelperBinary(): string {
 	throw new Error(`Missing sandbox helper binary at ${HELPER_EXE_PATH}`);
 }
 
-export function getOrCreateCapabilitySid(): string {
-	const sidPath = getPersistentSidPath();
-	try {
-		if (fs.existsSync(sidPath)) {
-			const existing = fs.readFileSync(sidPath, "utf8").trim();
-			if (/^S-1-5-21-\d+-\d+-\d+-\d+$/.test(existing)) {
-				return existing;
-			}
-		}
-	} catch {
-		// fall through
-	}
+function normalizeScopeList(paths: string[] | undefined, workspaceCwd: string): string {
+	if (!paths || paths.length === 0) return "";
+	return paths
+		.map((p) => resolveCanonicalPath(p, workspaceCwd).replace(/[\\/]+$/, "").toLowerCase())
+		.sort()
+		.join("|");
+}
 
-	const buf = crypto.randomBytes(16);
-	const r1 = buf.readUInt32LE(0);
-	const r2 = buf.readUInt32LE(4);
-	const r3 = buf.readUInt32LE(8);
-	const r4 = buf.readUInt32LE(12);
-	const sid = `S-1-5-21-${r1}-${r2}-${r3}-${r4}`;
+/**
+ * Derives a deterministic per-workspace + write-policy synthetic SID (S-1-5-21-...).
+ * Distinct workspaces NEVER share a restricted SID, preventing cross-workspace ACL accumulation.
+ */
+export function getWorkspaceCapabilitySid(workspaceCwd: string, policy?: Pick<SandboxPolicy, "extraWritePaths">): string {
+	const canonicalWorkspace = resolveCanonicalPath(".", workspaceCwd).replace(/[\\/]+$/, "").toLowerCase();
+	const extraWrites = normalizeScopeList(policy?.extraWritePaths, canonicalWorkspace);
+	const key = `pi-win-sandbox:restricted:${canonicalWorkspace}\n${extraWrites}`;
+	const digest = crypto.createHash("sha256").update(key).digest();
+	const r1 = digest.readUInt32LE(0);
+	const r2 = digest.readUInt32LE(4);
+	const r3 = digest.readUInt32LE(8);
+	const r4 = digest.readUInt32LE(12);
+	return `S-1-5-21-${r1}-${r2}-${r3}-${r4}`;
+}
 
-	try {
-		fs.mkdirSync(path.dirname(sidPath), { recursive: true });
-		fs.writeFileSync(sidPath, sid + "\n", "utf8");
-	} catch {
-		// non-fatal if ~/.pi/agent is read-only
-	}
-	return sid;
+/**
+ * Derives a deterministic per-workspace + read/write-policy AppContainer profile name.
+ * Distinct workspaces NEVER share an AppContainer SID, preventing cross-workspace ACL leakage.
+ */
+export function getWorkspaceAppContainerProfile(
+	workspaceCwd: string,
+	policy?: Pick<SandboxPolicy, "extraReadPaths" | "extraWritePaths">,
+): string {
+	const canonicalWorkspace = resolveCanonicalPath(".", workspaceCwd).replace(/[\\/]+$/, "").toLowerCase();
+	const extraReads = normalizeScopeList(policy?.extraReadPaths, canonicalWorkspace);
+	const extraWrites = normalizeScopeList(policy?.extraWritePaths, canonicalWorkspace);
+	const key = `pi-win-sandbox:appcontainer:${canonicalWorkspace}\n${extraReads}\n${extraWrites}`;
+	const hash = crypto.createHash("sha256").update(key).digest("hex").slice(0, 24);
+	return `PiWinSandbox.${hash}`;
 }
 
 export function getSandboxTempDir(cwd: string, mode: SandboxMode): string {
-	const hash = crypto.createHash("sha256").update(path.resolve(cwd).toLowerCase()).digest("hex").slice(0, 12);
+	const hash = crypto
+		.createHash("sha256")
+		.update(resolveCanonicalPath(".", cwd).replace(/[\\/]+$/, "").toLowerCase())
+		.digest("hex")
+		.slice(0, 16);
 	const localAppData = process.env.LOCALAPPDATA || os.tmpdir();
 	const primary = path.join(localAppData, "pi-win-sandbox", `tmp-${mode}-${hash}`);
 	try {
@@ -130,9 +145,8 @@ export function buildSandboxEnv(
 	env.TMP = tempDir;
 	env.TMPDIR = tempDir;
 	env.PI_WIN_SANDBOX_MODE = policy.mode;
-	env.PI_WIN_SANDBOX_NETWORK = policy.mode === "appcontainer" ? "kernel-offline" : policy.networkMode;
+	env.PI_WIN_SANDBOX_NETWORK = policy.mode === "appcontainer" ? "kernel-offline" : `proxy-${policy.networkMode}`;
 
-	// Clear pre-existing proxy vars before applying policy
 	for (const k of [
 		"HTTP_PROXY",
 		"HTTPS_PROXY",
@@ -152,7 +166,6 @@ export function buildSandboxEnv(
 	const isOffline = policy.mode === "appcontainer" || policy.networkMode === "off" || !proxyUrl;
 
 	if (isOffline) {
-		// Dead-proxy fallback (matches Codex windows-sandbox-rs apply_no_network_to_env)
 		const deadProxy = "http://127.0.0.1:9";
 		env.HTTP_PROXY = deadProxy;
 		env.HTTPS_PROXY = deadProxy;
@@ -170,7 +183,6 @@ export function buildSandboxEnv(
 		env.GOPROXY = "off";
 		env.DOTNET_CLI_TELEMETRY_OPTOUT = "1";
 	} else {
-		// Route well-behaved clients through our localhost domain-allowlist HTTP/HTTPS proxy
 		env.HTTP_PROXY = proxyUrl;
 		env.HTTPS_PROXY = proxyUrl;
 		env.ALL_PROXY = proxyUrl;
@@ -187,10 +199,6 @@ export function buildSandboxEnv(
 	return env;
 }
 
-/**
- * Discovers toolchain directories outside C:\Windows and C:\Program Files
- * (e.g., user-installed Node/Python/Git) so AppContainer can execute them read-only.
- */
 function discoverExtraReadableToolchainDirs(shellExe: string): string[] {
 	const dirs = new Set<string>();
 	const candidates = [path.dirname(shellExe), path.dirname(process.execPath)];
@@ -199,7 +207,6 @@ function discoverExtraReadableToolchainDirs(shellExe: string): string[] {
 		if (!d) continue;
 		const norm = path.resolve(d);
 		const lower = norm.toLowerCase();
-		// Windows grants ALL APPLICATION PACKAGES Read&Execute on C:\Windows & C:\Program Files by default
 		if (
 			lower.startsWith("c:\\windows\\") ||
 			lower === "c:\\windows" ||
@@ -216,12 +223,19 @@ function discoverExtraReadableToolchainDirs(shellExe: string): string[] {
 	return Array.from(dirs);
 }
 
-export function checkSandboxHelper(mode: "restricted" | "appcontainer"): HelperCheckResult {
+export function checkSandboxHelper(
+	mode: "restricted" | "appcontainer",
+	workspaceCwd = process.cwd(),
+	policy?: Pick<SandboxPolicy, "extraReadPaths" | "extraWritePaths">,
+): HelperCheckResult {
 	try {
 		const exe = ensureHelperBinary();
-		const args = ["--mode", mode, "--check"];
+		const canonicalWorkspace = resolveCanonicalPath(".", workspaceCwd);
+		const args = ["--mode", mode, "--cwd", canonicalWorkspace, "--check"];
 		if (mode === "restricted") {
-			args.push("--cap-sid", getOrCreateCapabilitySid());
+			args.push("--cap-sid", getWorkspaceCapabilitySid(canonicalWorkspace, policy));
+		} else {
+			args.push("--profile", getWorkspaceAppContainerProfile(canonicalWorkspace, policy));
 		}
 		const res = spawnSync(exe, args, { encoding: "utf8", windowsHide: true });
 		if (res.status !== 0) {
@@ -231,8 +245,7 @@ export function checkSandboxHelper(mode: "restricted" | "appcontainer"): HelperC
 				error: (res.stderr || res.stdout || `Helper exited with code ${res.status}`).trim(),
 			};
 		}
-		const parsed = JSON.parse(res.stdout.trim()) as HelperCheckResult;
-		return parsed;
+		return JSON.parse(res.stdout.trim()) as HelperCheckResult;
 	} catch (err) {
 		return {
 			ok: false,
@@ -258,10 +271,11 @@ export function buildHelperArgs(
 	const args: string[] = ["--mode", mode, "--cwd", canonicalExecCwd, "--temp-dir", tempDir];
 
 	if (mode === "restricted") {
-		args.push("--cap-sid", getOrCreateCapabilitySid());
+		args.push("--cap-sid", getWorkspaceCapabilitySid(canonicalWorkspace, policy));
+	} else {
+		args.push("--profile", getWorkspaceAppContainerProfile(canonicalWorkspace, policy));
 	}
 
-	// Writable roots: workspace + configured extraWritePaths
 	const writableSet = new Set<string>([canonicalWorkspace]);
 	for (const extra of policy.extraWritePaths) {
 		const resolved = resolveCanonicalPath(extra, canonicalWorkspace);
@@ -271,11 +285,9 @@ export function buildHelperArgs(
 		args.push("--writable", w);
 	}
 
-	// Shell runtime compatibility guard:
-	// - In `restricted` mode (WRITE_RESTRICTED token): MSYS2/Cygwin bash.exe hardcodes a signal-pipe DACL
-	//   that fails with Win32 error 5 (same reason OpenAI Codex uses PowerShell on Windows). Bridge to PowerShell.
-	// - In `appcontainer` mode: both MSYS2 bash.exe and .NET Framework powershell.exe fail DLL init (0xC0000142).
-	//   Bridge to native cmd.exe so AppContainer works out-of-the-box.
+	// Shell runtime compatibility bridge:
+	// - In `restricted` mode: MSYS2/Cygwin bash.exe fails signal-pipe DACL under WRITE_RESTRICTED; bridge to PowerShell.
+	// - In `appcontainer` mode: MSYS2 bash.exe & .NET Framework PowerShell 5.1 fail DLL init (0xC0000142); bridge to cmd.exe.
 	let effectiveShell = shellConfig;
 	const lowerShell = shellConfig.shell.toLowerCase();
 	const isMsysBash = lowerShell.endsWith("\\bash.exe") || lowerShell === "bash.exe";
@@ -296,7 +308,6 @@ export function buildHelperArgs(
 		};
 	}
 
-	// Readable roots for AppContainer (extra user-specified read dirs + non-standard toolchain dirs)
 	if (mode === "appcontainer") {
 		const readableSet = new Set<string>(discoverExtraReadableToolchainDirs(effectiveShell.shell));
 		for (const extra of policy.extraReadPaths) {
@@ -308,7 +319,6 @@ export function buildHelperArgs(
 		}
 	}
 
-	// OS-level DENY-write ACEs for sensitive workspace paths (.git, .pi, .env, etc.)
 	for (const denyPath of resolveOsDenyWritePaths(canonicalWorkspace, policy)) {
 		args.push("--deny-write", denyPath);
 	}
@@ -323,12 +333,13 @@ export function buildHelperArgs(
 
 /**
  * Creates a Pi-compatible BashOperations / PowerShellOperations backend
- * executing commands inside our native Windows sandbox helper.
+ * executing commands inside our native Windows sandbox helper (fail-closed).
  */
 export function createSandboxedShellOperations(params: {
 	workspaceCwd: string;
 	getPolicy: () => SandboxPolicy;
 	getProxyUrl: () => string | null;
+	getFailureReason: () => string | null;
 	resolveShellConfig: () => ShellConfigLike;
 }): {
 	exec: (command: string, cwd: string, options: SandboxExecOptions) => Promise<{ exitCode: number | null }>;
@@ -338,9 +349,15 @@ export function createSandboxedShellOperations(params: {
 			const policy = params.getPolicy();
 			const shellConfig = params.resolveShellConfig();
 
-			// If sandbox is explicitly turned off, run directly via resolved shell
 			if (policy.mode === "off" || process.platform !== "win32") {
 				return runDirectShell(shellConfig, command, cwd, options);
+			}
+
+			// Fail-closed: if startup sandbox verification failed, refuse to run shell commands
+			const failureReason = params.getFailureReason();
+			if (failureReason) {
+				options.onData(Buffer.from(`[pi-win-sandbox] BLOCKED (fail-closed): ${failureReason}\n`));
+				return Promise.resolve({ exitCode: 125 });
 			}
 
 			const tempDir = getSandboxTempDir(params.workspaceCwd, policy.mode);
@@ -372,7 +389,6 @@ export function createSandboxedShellOperations(params: {
 					options.timeout && options.timeout > 0
 						? setTimeout(() => {
 								timedOut = true;
-								// Killing helper closes its Job Object handle -> kernel terminates entire child tree
 								child.kill();
 							}, options.timeout * 1000)
 						: undefined;
